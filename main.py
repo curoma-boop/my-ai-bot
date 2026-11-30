@@ -41,6 +41,7 @@ SYSTEM_PROMPT = os.getenv(
 MAX_MESSAGE_LENGTH = int(os.getenv("MAX_MESSAGE_LENGTH", "4000"))
 HISTORY_SIZE = int(os.getenv("HISTORY_SIZE", "20"))
 REQUEST_TIMEOUT = float(os.getenv("OPENAI_TIMEOUT", "60"))
+MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "12000"))
 DATABASE_PATH = os.getenv("DATABASE_PATH", "bot_history.db")
 
 if not BOT_TOKEN:
@@ -117,7 +118,12 @@ def load_history(chat_id, user_id):
         ).fetchall()
     while rows and rows[0][0] != "user":
         rows.pop(0)
-    return [{"role": role, "content": content} for role, content in reversed(rows)]
+    history = [{"role": role, "content": content} for role, content in reversed(rows)]
+    while history and sum(len(item["content"]) for item in history) > MAX_CONTEXT_CHARS:
+        history.pop(0)
+        if history and history[0]["role"] == "assistant":
+            history.pop(0)
+    return history
 
 
 def save_message(chat_id, user_id, role, content):
@@ -179,6 +185,21 @@ def is_tiananmen_topic(text):
         any(marker in normalized for marker in ("пекин", "китай"))
         and any(marker in normalized for marker in ("1989", "4 июня", "протест", "разгон", "танк", "цензур"))
     )
+
+
+def split_answer(text, limit=3800):
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
 
 # Клиент для нейросети (DeepSeek)
 client = AsyncOpenAI(
@@ -250,9 +271,6 @@ async def all_messages_handler(message: types.Message):
             await message.answer(random.choice(RUDE_REPLIES), reply_markup=keyboard)
             return
 
-        history = load_history(chat_id, user_id)
-        user_message = {"role": "user", "content": text}
-        history.append(user_message)
         tone_instruction = (
             "Собеседник говорит грубо. Ответь максимально жёстко и матерно, без вежливых формальностей: "
             "сначала дай прямой ответ или выполни действие, затем добавь короткий едкий подкол. "
@@ -262,6 +280,8 @@ async def all_messages_handler(message: types.Message):
         )
 
         try:
+            history = load_history(chat_id, user_id)
+            history.append({"role": "user", "content": text})
             response = await client.chat.completions.create(
                 model=OPENAI_MODEL,
                 messages=[
@@ -276,8 +296,8 @@ async def all_messages_handler(message: types.Message):
                 answer = TIANANMEN_REPLY if is_tiananmen_topic(text) else random.choice(RUDE_REPLIES)
             save_message(chat_id, user_id, "user", text)
             save_message(chat_id, user_id, "assistant", answer)
-            for offset in range(0, len(answer), 4000):
-                await message.answer(answer[offset:offset + 4000], reply_markup=keyboard)
+            for chunk in split_answer(answer):
+                await message.answer(chunk, reply_markup=keyboard)
         except (APITimeoutError, APIConnectionError):
             logging.exception("Ollama недоступна")
             await message.answer(
