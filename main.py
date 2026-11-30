@@ -129,6 +129,15 @@ def is_short_insult(text):
     return not re.search(r"\b(как|что|где|когда|почему|зачем|можешь|сделай|помоги)\b|[?]", text.lower())
 
 
+def is_refusal(text):
+    normalized = text.lower()
+    refusal_markers = (
+        "я не могу", "не могу продолжить", "не могу помочь", "не могу ответить",
+        "извините", "простите", "抱歉", "无法", "不能", "对不起", "i can't", "i cannot",
+    )
+    return any(marker in normalized for marker in refusal_markers)
+
+
 def mentions_family(text):
     words = {word.strip(".,!?;:()[]{}\"'").lower() for word in text.split()}
     return bool(words & FAMILY_WORDS)
@@ -226,6 +235,8 @@ async def all_messages_handler(message: types.Message):
             answer = response.choices[0].message.content
             if not answer:
                 raise RuntimeError("Модель вернула пустой ответ")
+            if contains_rudeness(text) and is_refusal(answer):
+                answer = random.choice(RUDE_REPLIES)
             save_message(user_id, "assistant", answer)
             for offset in range(0, len(answer), 4000):
                 await message.answer(answer[offset:offset + 4000], reply_markup=keyboard)
