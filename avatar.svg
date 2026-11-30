@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">AI bot avatar</title>
+  <desc id="desc">Friendly blue robot on a dark gradient background</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#101A3A"/>
+      <stop offset="1" stop-color="#087E8B"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E9FBFF"/>
+      <stop offset="1" stop-color="#A6DDE8"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#061126" flood-opacity=".4"/>
+    </filter>
+  </defs>
+
+  <rect width="1024" height="1024" rx="220" fill="url(#bg)"/>
+  <circle cx="180" cy="180" r="120" fill="#5DE1E6" opacity=".12"/>
+  <circle cx="850" cy="850" r="190" fill="#7B61FF" opacity=".15"/>
+
+  <g filter="url(#shadow)">
+    <path d="M512 175v-58" stroke="#A6DDE8" stroke-width="28" stroke-linecap="round"/>
+    <circle cx="512" cy="92" r="28" fill="#FFCE56"/>
+
+    <rect x="220" y="245" width="584" height="465" rx="150" fill="url(#face)" stroke="#6AC6D3" stroke-width="18"/>
+    <rect x="275" y="350" width="474" height="235" rx="90" fill="#102044"/>
+
+    <circle cx="400" cy="468" r="42" fill="#5DE1E6"/>
+    <circle cx="624" cy="468" r="42" fill="#5DE1E6"/>
+    <circle cx="388" cy="454" r="12" fill="#FFFFFF" opacity=".85"/>
+    <circle cx="612" cy="454" r="12" fill="#FFFFFF" opacity=".85"/>
+
+    <path d="M430 630c48 35 116 35 164 0" fill="none" stroke="#102044" stroke-width="22" stroke-linecap="round"/>
+    <path d="M220 430h-72M804 430h72" stroke="#A6DDE8" stroke-width="28" stroke-linecap="round"/>
+    <circle cx="130" cy="430" r="22" fill="#FFCE56"/>
+    <circle cx="894" cy="430" r="22" fill="#FFCE56"/>
+
+    <path d="M315 730v75M709 730v75" stroke="#A6DDE8" stroke-width="32" stroke-linecap="round"/>
+    <path d="M260 805h110M654 805h110" stroke="#5DE1E6" stroke-width="28" stroke-linecap="round"/>
+  </g>
+</svg>

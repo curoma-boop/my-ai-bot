@@ -1,63 +1,243 @@
 import asyncio
 import logging
 import os
-from dotenv import load_dotenv
+import sqlite3
+from contextlib import closing
+
 from aiogram import Bot, Dispatcher, types
-from aiogram.filters import CommandStart
 from aiogram.client.session.aiohttp import AiohttpSession
-from openai import AsyncOpenAI
+from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.filters import Command, CommandStart
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from dotenv import load_dotenv
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, APITimeoutError
 
 # Загружаем переменные окружения из .env
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-BASE_URL = os.getenv("OPENAI_BASE_URL")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "ollama")
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "qwen2.5:3b")
+PROXY_URL = os.getenv("TELEGRAM_PROXY_URL")
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "Ты крайне дерзкий, матерящийся и саркастичный AI-ассистент. Отвечай на языке пользователя. "
+    "Если собеседник грубит, отвечай ещё жёстче: используй разговорный мат, резкие подколы "
+    "и оскорбительные обращения, но сначала всегда отвечай на вопрос или выполняй действие. "
+    "Не читай нотации, не смягчай тон без причины, не угрожай и не желай вреда. "
+    "Не упоминай болезни, смерть или родственников в оскорблениях.",
+)
+MAX_MESSAGE_LENGTH = int(os.getenv("MAX_MESSAGE_LENGTH", "4000"))
+HISTORY_SIZE = int(os.getenv("HISTORY_SIZE", "20"))
+REQUEST_TIMEOUT = float(os.getenv("OPENAI_TIMEOUT", "60"))
+DATABASE_PATH = os.getenv("DATABASE_PATH", "bot_history.db")
 
-# Настройка прокси для обхода блокировки Telegram
-# Здесь используются публичные прокси. Если один не работает, попробуй поменять на другой из списка:
-PROXY_URL = "socks5://185.221.160.172:1080" 
-
-session = AiohttpSession(proxy=PROXY_URL)
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+session = AiohttpSession(proxy=PROXY_URL) if PROXY_URL else AiohttpSession()
 bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher()
+user_locks = {}
+
+RUDE_WORDS = {
+    "блядь", "блять", "бля", "ебать", "ебаный", "ебаный", "хуй", "хуесос",
+    "пиздец", "пизда", "мудак", "дебил", "идиот", "говно", "сука", "пидр",
+}
+FAMILY_WORDS = {
+    "мама", "мать", "мамка", "матушка", "папа", "отец", "батя",
+    "родня", "родители", "семья", "сестра", "брат",
+}
+FAMILY_REPLIES = (
+    "Родных не трогай. Хочешь поругаться — говори со мной, клоун.",
+    "Семью оставь в покое. Есть что сказать — говори по делу.",
+    "У тебя кроме чужих родственников в словарном запасе что-нибудь есть?",
+    "Громче всех хамит тот, кому сказать нечего. Переключайся на нормальный разговор.",
+)
+RUDE_REPLIES = (
+    "Дароу, ублюдок. Чё хотел?",
+    "Иди нахуй, клоун. Если есть дело — говори по существу.",
+    "О, явился, хуесос. Чё надо?",
+    "Закрой варежку и сформулируй вопрос нормально.",
+    "Ты сначала мысль найди, потом уже выпендривайся.",
+    "Чё хотел, герой дивана? Давай по делу.",
+    "Материться умеешь, а думать научился?",
+    "Слабовато. Давай ещё раз, только теперь с нормальным вопросом.",
+    "Не ной, чемпион. Говори, зачем пришёл.",
+    "Уровень аргументации — плинтус. Попробуй ещё раз.",
+)
+
+keyboard = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="🧹 Очистить историю"), KeyboardButton(text="❓ Помощь")]],
+    resize_keyboard=True,
+)
+
+
+def init_database():
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS messages ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "user_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, "
+            "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.commit()
+
+
+def load_history(user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        rows = connection.execute(
+            "SELECT role, content FROM messages WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT ?", (user_id, HISTORY_SIZE)
+        ).fetchall()
+    return [{"role": role, "content": content} for role, content in reversed(rows)]
+
+
+def save_message(user_id, role, content):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute(
+            "INSERT INTO messages (user_id, role, content) VALUES (?, ?, ?)",
+            (user_id, role, content),
+        )
+        connection.commit()
+
+
+def clear_history(user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+        connection.commit()
+
+
+def contains_rudeness(text):
+    words = {word.strip(".,!?;:()[]{}\"'").lower() for word in text.split()}
+    return bool(words & RUDE_WORDS)
+
+
+def mentions_family(text):
+    words = {word.strip(".,!?;:()[]{}\"'").lower() for word in text.split()}
+    return bool(words & FAMILY_WORDS)
 
 # Клиент для нейросети (DeepSeek)
 client = AsyncOpenAI(
     api_key=OPENAI_API_KEY,
-    base_url=BASE_URL
+    base_url=BASE_URL,
+    timeout=REQUEST_TIMEOUT,
 )
 
 @dp.message(CommandStart())
 async def start_handler(message: types.Message):
-    await message.answer("Привет! Я AI-бот на базе DeepSeek. Напиши мне что-нибудь, и я отвечу.")
+    clear_history(message.from_user.id)
+    await message.answer(
+        "Привет! Я локальный AI-бот. Напиши вопрос — отвечу через Ollama.\n"
+        "История сохраняется между перезапусками.",
+        reply_markup=keyboard,
+    )
+
+@dp.message(Command("reset"))
+async def reset_handler(message: types.Message):
+    clear_history(message.from_user.id)
+    await message.answer("История диалога очищена.", reply_markup=keyboard)
+
+
+@dp.message(Command("help"))
+async def help_handler(message: types.Message):
+    await message.answer(
+        "Команды:\n"
+        "/start — начать новый диалог\n"
+        "/reset — очистить историю\n"
+        "/help — показать эту справку",
+        reply_markup=keyboard,
+    )
 
 @dp.message()
 async def all_messages_handler(message: types.Message):
     if not message.text:
         return
 
-    # Показываем, что бот "печатает..."
-    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-
-    try:
-        response = await client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {"role": "system", "content": "Ты полезный и дружелюбный ассистент."},
-                {"role": "user", "content": message.text}
-            ]
+    text = message.text.strip()
+    if not text:
+        return
+    if len(text) > MAX_MESSAGE_LENGTH:
+        await message.answer(
+            f"Сообщение слишком длинное. Максимум — {MAX_MESSAGE_LENGTH} символов."
         )
-        answer = response.choices[0].message.content
-        await message.answer(answer)
-    except Exception as e:
-        logging.error(f"Ошибка LLM: {e}")
-        await message.answer(f"Ошибка: {e}")
+        return
+
+    if text == "🧹 Очистить историю":
+        await reset_handler(message)
+        return
+    if text == "❓ Помощь":
+        await help_handler(message)
+        return
+
+    user_id = message.from_user.id
+    lock = user_locks.setdefault(user_id, asyncio.Lock())
+    if lock.locked():
+        await message.answer("Я ещё отвечаю на предыдущий вопрос. Подождите немного.")
+        return
+
+    async with lock:
+        await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+        if mentions_family(text):
+            import random
+            await message.answer(random.choice(FAMILY_REPLIES), reply_markup=keyboard)
+            return
+
+        history = load_history(user_id)
+        user_message = {"role": "user", "content": text}
+        history.append(user_message)
+        save_message(user_id, "user", text)
+        tone_instruction = (
+            "Собеседник говорит грубо. Ответь максимально жёстко и матерно, без вежливых формальностей: "
+            "сначала дай прямой ответ или выполни действие, затем добавь короткий едкий подкол. "
+            "Не превращай ответ в угрозу и не трогай родственников, болезни или смерть."
+            if contains_rudeness(text)
+            else ""
+        )
+
+        try:
+            response = await client.chat.completions.create(
+                model=OPENAI_MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    *([{"role": "system", "content": tone_instruction}] if tone_instruction else []),
+                    *history,
+                ],
+            )
+            answer = response.choices[0].message.content
+            if not answer:
+                raise RuntimeError("Модель вернула пустой ответ")
+            save_message(user_id, "assistant", answer)
+            for offset in range(0, len(answer), 4000):
+                await message.answer(answer[offset:offset + 4000], reply_markup=keyboard)
+        except (APITimeoutError, APIConnectionError):
+            clear_history(user_id)
+            logging.exception("Ollama недоступна")
+            await message.answer(
+                "Не могу подключиться к Ollama. Запустите Ollama или перезапустите бота через run.bat."
+            )
+        except APIStatusError as e:
+            clear_history(user_id)
+            logging.error("Локальная модель вернула HTTP %s", e.status_code)
+            await message.answer(f"Локальная модель не обработала запрос (ошибка {e.status_code}).")
+        except Exception:
+            clear_history(user_id)
+            logging.exception("Непредвиденная ошибка при обращении к LLM")
+            await message.answer("Не удалось получить ответ. Проверьте, что Ollama запущена.")
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    init_database()
     print("Бот запущен...")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    except TelegramUnauthorizedError:
+        logging.error("Telegram отклонил BOT_TOKEN")
+        print("Ошибка: BOT_TOKEN недействителен. Получите новый токен у @BotFather и обновите .env.")
+    finally:
+        await client.close()
+        await bot.session.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
