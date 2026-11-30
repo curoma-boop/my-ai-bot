@@ -30,10 +30,6 @@ if ($models -notmatch "qwen2.5:3b") {
     }
 }
 
-if (-not (Get-Process -Name "ollama" -ErrorAction SilentlyContinue)) {
-    Start-Process -FilePath $ollamaPath
-}
-
 Write-Host "Waiting for Ollama API..." -ForegroundColor Cyan
 $ready = $false
 for ($attempt = 1; $attempt -le 15; $attempt++) {
@@ -45,6 +41,21 @@ for ($attempt = 1; $attempt -le 15; $attempt++) {
         Start-Sleep -Seconds 1
     }
 }
+
+if (-not $ready) {
+    Write-Host "Starting Ollama server..." -ForegroundColor Cyan
+    Start-Process -FilePath $ollamaPath -ArgumentList "serve" -WindowStyle Hidden
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
+        try {
+            Invoke-WebRequest -Uri "http://localhost:11434/api/tags" -UseBasicParsing -TimeoutSec 2 | Out-Null
+            $ready = $true
+            break
+        } catch {
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
 if (-not $ready) {
     throw "Ollama API is not responding on http://localhost:11434."
 }
