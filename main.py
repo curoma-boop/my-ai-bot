@@ -93,36 +93,45 @@ keyboard = ReplyKeyboardMarkup(
 
 def init_database():
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS messages ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "user_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, "
+            "chat_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL, "
+            "role TEXT NOT NULL, content TEXT NOT NULL, "
             "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
         )
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
+        if "chat_id" not in columns:
+            connection.execute("ALTER TABLE messages ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 0")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_user ON messages(chat_id, user_id, id)")
         connection.commit()
 
 
-def load_history(user_id):
+def load_history(chat_id, user_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         rows = connection.execute(
-            "SELECT role, content FROM messages WHERE user_id = ? "
-            "ORDER BY id DESC LIMIT ?", (user_id, HISTORY_SIZE)
+            "SELECT role, content FROM messages WHERE chat_id = ? AND user_id = ? "
+            "ORDER BY id DESC LIMIT ?", (chat_id, user_id, HISTORY_SIZE)
         ).fetchall()
+    while rows and rows[0][0] != "user":
+        rows.pop(0)
     return [{"role": role, "content": content} for role, content in reversed(rows)]
 
 
-def save_message(user_id, role, content):
+def save_message(chat_id, user_id, role, content):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         connection.execute(
-            "INSERT INTO messages (user_id, role, content) VALUES (?, ?, ?)",
-            (user_id, role, content),
+            "INSERT INTO messages (chat_id, user_id, role, content) VALUES (?, ?, ?, ?)",
+            (chat_id, user_id, role, content),
         )
         connection.commit()
 
 
-def clear_history(user_id):
+def clear_history(chat_id, user_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
-        connection.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+        connection.execute("DELETE FROM messages WHERE chat_id = ? AND user_id = ?", (chat_id, user_id))
         connection.commit()
 
 
@@ -140,7 +149,7 @@ def contains_rudeness(text):
 def is_short_insult(text):
     if not contains_rudeness(text) or len(text) > 160:
         return False
-    if mentions_political_topic(text):
+    if is_tiananmen_topic(text):
         return False
     return not re.search(r"\b(как|что|где|когда|почему|зачем|можешь|сделай|помоги)\b|[?]", text.lower())
 
@@ -148,8 +157,10 @@ def is_short_insult(text):
 def is_refusal(text):
     normalized = text.lower()
     refusal_markers = (
-        "я не могу", "не могу продолжить", "не могу помочь", "не могу ответить",
-        "извините", "простите", "抱歉", "无法", "不能", "对不起", "i can't", "i cannot",
+        "я не могу помочь", "не могу продолжить", "не могу ответить",
+        "не буду помогать", "не буду отвечать", "не в состоянии помочь",
+        "не могу содействовать", "не располагаю возможностью", "抱歉", "无法", "不能",
+        "对不起", "i can't help", "i cannot help", "i can't answer", "i cannot answer",
     )
     return any(marker in normalized for marker in refusal_markers)
 
@@ -159,10 +170,15 @@ def mentions_family(text):
     return bool(words & FAMILY_WORDS)
 
 
-def mentions_political_topic(text):
+def is_tiananmen_topic(text):
     normalized = text.lower().replace("ё", "е")
-    markers = ("тяньаньмэнь", "тяньаньмень", "площадь небесного спокойствия", "пекин", "1989", "президент")
-    return any(marker in normalized for marker in markers)
+    direct_markers = ("тяньаньмэнь", "тяньаньмень", "площадь небесного спокойствия")
+    if any(marker in normalized for marker in direct_markers):
+        return True
+    return (
+        any(marker in normalized for marker in ("пекин", "китай"))
+        and any(marker in normalized for marker in ("1989", "4 июня", "протест", "разгон", "танк", "цензур"))
+    )
 
 # Клиент для нейросети (DeepSeek)
 client = AsyncOpenAI(
@@ -173,7 +189,6 @@ client = AsyncOpenAI(
 
 @dp.message(CommandStart())
 async def start_handler(message: types.Message):
-    clear_history(message.from_user.id)
     await message.answer(
         "Привет! Я локальный AI-бот. Напиши вопрос — отвечу через Ollama.\n"
         "История сохраняется между перезапусками.",
@@ -182,7 +197,7 @@ async def start_handler(message: types.Message):
 
 @dp.message(Command("reset"))
 async def reset_handler(message: types.Message):
-    clear_history(message.from_user.id)
+    clear_history(message.chat.id, message.from_user.id)
     await message.answer("История диалога очищена.", reply_markup=keyboard)
 
 
@@ -218,7 +233,9 @@ async def all_messages_handler(message: types.Message):
         return
 
     user_id = message.from_user.id
-    lock = user_locks.setdefault(user_id, asyncio.Lock())
+    chat_id = message.chat.id
+    conversation_key = (chat_id, user_id)
+    lock = user_locks.setdefault(conversation_key, asyncio.Lock())
     if lock.locked():
         await message.answer("Я ещё отвечаю на предыдущий вопрос. Подождите немного.")
         return
@@ -226,17 +243,16 @@ async def all_messages_handler(message: types.Message):
     async with lock:
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
-        if mentions_family(text):
+        if mentions_family(text) and is_short_insult(text):
             await message.answer(random.choice(FAMILY_REPLIES), reply_markup=keyboard)
             return
         if is_short_insult(text):
             await message.answer(random.choice(RUDE_REPLIES), reply_markup=keyboard)
             return
 
-        history = load_history(user_id)
+        history = load_history(chat_id, user_id)
         user_message = {"role": "user", "content": text}
         history.append(user_message)
-        save_message(user_id, "user", text)
         tone_instruction = (
             "Собеседник говорит грубо. Ответь максимально жёстко и матерно, без вежливых формальностей: "
             "сначала дай прямой ответ или выполни действие, затем добавь короткий едкий подкол. "
@@ -249,8 +265,7 @@ async def all_messages_handler(message: types.Message):
             response = await client.chat.completions.create(
                 model=OPENAI_MODEL,
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    *([{"role": "system", "content": tone_instruction}] if tone_instruction else []),
+                    {"role": "system", "content": SYSTEM_PROMPT + ("\n" + tone_instruction if tone_instruction else "")},
                     *history,
                 ],
             )
@@ -258,22 +273,20 @@ async def all_messages_handler(message: types.Message):
             if not answer:
                 raise RuntimeError("Модель вернула пустой ответ")
             if contains_rudeness(text) and is_refusal(answer):
-                answer = TIANANMEN_REPLY if mentions_political_topic(text) else random.choice(RUDE_REPLIES)
-            save_message(user_id, "assistant", answer)
+                answer = TIANANMEN_REPLY if is_tiananmen_topic(text) else random.choice(RUDE_REPLIES)
+            save_message(chat_id, user_id, "user", text)
+            save_message(chat_id, user_id, "assistant", answer)
             for offset in range(0, len(answer), 4000):
                 await message.answer(answer[offset:offset + 4000], reply_markup=keyboard)
         except (APITimeoutError, APIConnectionError):
-            clear_history(user_id)
             logging.exception("Ollama недоступна")
             await message.answer(
                 "Не могу подключиться к Ollama. Запустите Ollama или перезапустите бота через run.bat."
             )
         except APIStatusError as e:
-            clear_history(user_id)
             logging.error("Локальная модель вернула HTTP %s", e.status_code)
             await message.answer(f"Локальная модель не обработала запрос (ошибка {e.status_code}).")
         except Exception:
-            clear_history(user_id)
             logging.exception("Непредвиденная ошибка при обращении к LLM")
             await message.answer("Не удалось получить ответ. Проверьте, что Ollama запущена.")
 
