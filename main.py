@@ -4,7 +4,7 @@ import os
 import random
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -58,7 +58,7 @@ RUDE_WORDS = {
 }
 FAMILY_WORDS = {
     "мама", "мать", "мамка", "матушка", "папа", "отец", "батя",
-    "родня", "родители", "семья", "сестра", "брат",
+    "родня", "родители", "семья", "сестра", "брат", "сын", "дочь",
 }
 FAMILY_REPLIES = (
     "Родных не трогай. Хочешь поругаться — говори со мной, клоун.",
@@ -135,6 +135,19 @@ def save_message(chat_id, user_id, role, content):
         connection.commit()
 
 
+def save_exchange(chat_id, user_id, user_text, assistant_text):
+    with closing(sqlite3.connect(DATABASE_PATH, timeout=5)) as connection:
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.executemany(
+            "INSERT INTO messages (chat_id, user_id, role, content) VALUES (?, ?, ?, ?)",
+            [
+                (chat_id, user_id, "user", user_text),
+                (chat_id, user_id, "assistant", assistant_text),
+            ],
+        )
+        connection.commit()
+
+
 def clear_history(chat_id, user_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         connection.execute("DELETE FROM messages WHERE chat_id = ? AND user_id = ?", (chat_id, user_id))
@@ -142,14 +155,25 @@ def clear_history(chat_id, user_id):
 
 
 def contains_rudeness(text):
-    normalized = text.lower().replace("ё", "е")
+    normalized = normalize_for_detection(text)
     words = {word.strip(".,!?;:()[]{}\"'") for word in normalized.split()}
+    compact = re.sub(r"[\W_]+", "", normalized, flags=re.UNICODE)
+    compact = re.sub(r"(.)\1{2,}", r"\1\1", compact)
     return bool(words & RUDE_WORDS) or bool(
         re.search(
-            r"\b(бля\w*|еб\w*|ху[йеяюе]\w*|пизд\w*|шлюх\w*|говн\w*)\b",
+            r"(бля\w*|еб\w*|ху[йеяюе]\w*|пизд\w*|шлюх\w*|говн\w*|пидор\w*|пидорас\w*|долбоеб\w*|еблан\w*|хует\w*|нахуй\w*)",
             normalized,
         )
-    )
+    ) or bool(re.search(r"(бля|еб|пизд|шлюх|говн|ху[йеяюе])", compact))
+
+
+def normalize_for_detection(text):
+    normalized = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", text)
+    normalized = normalized.casefold().replace("ё", "е")
+    return normalized.translate(str.maketrans({
+        "a": "а", "e": "е", "o": "о", "x": "х", "y": "у", "p": "р",
+        "c": "с", "k": "к", "b": "в", "m": "м",
+    }))
 
 
 def is_short_insult(text):
@@ -172,8 +196,19 @@ def is_refusal(text):
 
 
 def mentions_family(text):
-    words = {word.strip(".,!?;:()[]{}\"'").lower() for word in text.split()}
+    words = {word.strip(".,!?;:()[]{}\"'").lower() for word in normalize_for_detection(text).split()}
     return bool(words & FAMILY_WORDS)
+
+
+def is_family_attack(text):
+    if not mentions_family(text):
+        return False
+    normalized = normalize_for_detection(text)
+    family_attack_markers = (
+        "сын", "дочь", "мам", "матер", "папаш", "родн", "семейк",
+        "еб", "трах", "шлюх", "сукин", "бля", "хуй", "пизд", "говн",
+    )
+    return contains_rudeness(text) or any(marker in normalized for marker in family_attack_markers)
 
 
 def is_tiananmen_topic(text):
@@ -262,9 +297,10 @@ async def all_messages_handler(message: types.Message):
         return
 
     async with lock:
-        await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        with suppress(Exception):
+            await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
-        if mentions_family(text) and is_short_insult(text):
+        if is_family_attack(text) and is_short_insult(text):
             await message.answer(random.choice(FAMILY_REPLIES), reply_markup=keyboard)
             return
         if is_short_insult(text):
@@ -294,8 +330,7 @@ async def all_messages_handler(message: types.Message):
                 raise RuntimeError("Модель вернула пустой ответ")
             if contains_rudeness(text) and is_refusal(answer):
                 answer = TIANANMEN_REPLY if is_tiananmen_topic(text) else random.choice(RUDE_REPLIES)
-            save_message(chat_id, user_id, "user", text)
-            save_message(chat_id, user_id, "assistant", answer)
+            save_exchange(chat_id, user_id, text, answer)
             for chunk in split_answer(answer):
                 await message.answer(chunk, reply_markup=keyboard)
         except (APITimeoutError, APIConnectionError):
