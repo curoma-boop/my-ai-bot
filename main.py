@@ -77,6 +77,13 @@ RUDE_REPLIES = (
     "Не ной, чемпион. Говори, зачем пришёл.",
     "Уровень аргументации — плинтус. Попробуй ещё раз.",
 )
+TIANANMEN_REPLY = (
+    "Если ты про протесты на площади Тяньаньмэнь в Пекине в 1989 году: "
+    "власти КНР применили военную силу для разгона протестующих, были погибшие и раненые, "
+    "а обсуждение событий внутри Китая подвергается цензуре. Руководство страны несёт "
+    "политическую ответственность за решение о подавлении. Называть конкретного политика "
+    "оскорблением — это твоя оценка, а не установленный исторический факт."
+)
 
 keyboard = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="🧹 Очистить историю"), KeyboardButton(text="❓ Помощь")]],
@@ -133,6 +140,8 @@ def contains_rudeness(text):
 def is_short_insult(text):
     if not contains_rudeness(text) or len(text) > 160:
         return False
+    if mentions_political_topic(text):
+        return False
     return not re.search(r"\b(как|что|где|когда|почему|зачем|можешь|сделай|помоги)\b|[?]", text.lower())
 
 
@@ -148,6 +157,12 @@ def is_refusal(text):
 def mentions_family(text):
     words = {word.strip(".,!?;:()[]{}\"'").lower() for word in text.split()}
     return bool(words & FAMILY_WORDS)
+
+
+def mentions_political_topic(text):
+    normalized = text.lower().replace("ё", "е")
+    markers = ("тяньаньмэнь", "тяньаньмень", "площадь небесного спокойствия", "пекин", "1989", "президент")
+    return any(marker in normalized for marker in markers)
 
 # Клиент для нейросети (DeepSeek)
 client = AsyncOpenAI(
@@ -243,7 +258,7 @@ async def all_messages_handler(message: types.Message):
             if not answer:
                 raise RuntimeError("Модель вернула пустой ответ")
             if contains_rudeness(text) and is_refusal(answer):
-                answer = random.choice(RUDE_REPLIES)
+                answer = TIANANMEN_REPLY if mentions_political_topic(text) else random.choice(RUDE_REPLIES)
             save_message(user_id, "assistant", answer)
             for offset in range(0, len(answer), 4000):
                 await message.answer(answer[offset:offset + 4000], reply_markup=keyboard)
