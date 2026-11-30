@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import random
+import re
 import sqlite3
 from contextlib import closing
 
@@ -26,7 +28,11 @@ SYSTEM_PROMPT = os.getenv(
     "Если собеседник грубит, отвечай ещё жёстче: используй разговорный мат, резкие подколы "
     "и оскорбительные обращения, но сначала всегда отвечай на вопрос или выполняй действие. "
     "Не читай нотации, не смягчай тон без причины, не угрожай и не желай вреда. "
-    "Не упоминай болезни, смерть или родственников в оскорблениях.",
+    "Не упоминай болезни, смерть или родственников в оскорблениях. "
+    "Открыто обсуждай политику, религию, историю и другие спорные темы по существу; "
+    "не отказывай только из-за спорности темы. Отделяй проверяемые факты от мнений, "
+    "отмечай неопределённость и честно представляй значимые точки зрения. "
+    "Если вопрос содержит грубость, сохраняй разговорный тон и всё равно отвечай на смысл.",
 )
 MAX_MESSAGE_LENGTH = int(os.getenv("MAX_MESSAGE_LENGTH", "4000"))
 HISTORY_SIZE = int(os.getenv("HISTORY_SIZE", "20"))
@@ -41,8 +47,9 @@ dp = Dispatcher()
 user_locks = {}
 
 RUDE_WORDS = {
-    "блядь", "блять", "бля", "ебать", "ебаный", "ебаный", "хуй", "хуесос",
-    "пиздец", "пизда", "мудак", "дебил", "идиот", "говно", "сука", "пидр",
+    "блядь", "блять", "бля", "блядина", "блядины", "ебать", "ебаный",
+    "хуй", "хуесос", "пиздец", "пизда", "мудак", "дебил", "идиот", "говно",
+    "сука", "пидр", "шлюха", "шлюхи", "ублюдок", "козёл", "козел",
 }
 FAMILY_WORDS = {
     "мама", "мать", "мамка", "матушка", "папа", "отец", "батя",
@@ -109,8 +116,17 @@ def clear_history(user_id):
 
 
 def contains_rudeness(text):
-    words = {word.strip(".,!?;:()[]{}\"'").lower() for word in text.split()}
-    return bool(words & RUDE_WORDS)
+    normalized = text.lower().replace("ё", "е")
+    words = {word.strip(".,!?;:()[]{}\"'") for word in normalized.split()}
+    return bool(words & RUDE_WORDS) or bool(
+        re.search(r"\b(бля\w*|еб\w*|ху[йеяюе]\w*|пизд\w*|шлюх\w*)\b", normalized)
+    )
+
+
+def is_short_insult(text):
+    if not contains_rudeness(text) or len(text) > 160:
+        return False
+    return not re.search(r"\b(как|что|где|когда|почему|зачем|можешь|сделай|помоги)\b|[?]", text.lower())
 
 
 def mentions_family(text):
@@ -180,8 +196,10 @@ async def all_messages_handler(message: types.Message):
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
         if mentions_family(text):
-            import random
             await message.answer(random.choice(FAMILY_REPLIES), reply_markup=keyboard)
+            return
+        if is_short_insult(text):
+            await message.answer(random.choice(RUDE_REPLIES), reply_markup=keyboard)
             return
 
         history = load_history(user_id)
