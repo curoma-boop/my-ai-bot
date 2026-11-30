@@ -19,7 +19,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "ollama")
-BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "qwen2.5:3b")
 PROXY_URL = os.getenv("TELEGRAM_PROXY_URL")
 SYSTEM_PROMPT = os.getenv(

@@ -34,7 +34,7 @@ Write-Host "Waiting for Ollama API..." -ForegroundColor Cyan
 $ready = $false
 for ($attempt = 1; $attempt -le 15; $attempt++) {
     try {
-        Invoke-WebRequest -Uri "http://localhost:11434/api/tags" -UseBasicParsing -TimeoutSec 2 | Out-Null
+        Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2 | Out-Null
         $ready = $true
         break
     } catch {
@@ -47,7 +47,7 @@ if (-not $ready) {
     Start-Process -FilePath $ollamaPath -ArgumentList "serve" -WindowStyle Hidden
     for ($attempt = 1; $attempt -le 30; $attempt++) {
         try {
-            Invoke-WebRequest -Uri "http://localhost:11434/api/tags" -UseBasicParsing -TimeoutSec 2 | Out-Null
+            Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2 | Out-Null
             $ready = $true
             break
         } catch {
@@ -57,7 +57,7 @@ if (-not $ready) {
 }
 
 if (-not $ready) {
-    throw "Ollama API is not responding on http://localhost:11434."
+    throw "Ollama API is not responding on http://127.0.0.1:11434."
 }
 
 Write-Host "Installing dependencies..." -ForegroundColor Cyan
